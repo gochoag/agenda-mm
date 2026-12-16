@@ -700,20 +700,26 @@ class ApiService {
   static const String _latestReleaseUrl =
       'https://api.github.com/repos/gochoag/agenda-mm/releases/latest';
 
-  Future<AppVersionInfo?> checkAppVersion() async {
+  Future<AppVersionInfo?> checkAppVersion({bool throwOnError = false}) async {
     try {
       final response = await _rawClient
           .get(
             Uri.parse(_latestReleaseUrl),
-            headers: {'Accept': 'application/vnd.github+json'},
+            headers: {
+              'Accept': 'application/vnd.github+json',
+              'User-Agent': 'AgendaMM-Android',
+            },
           )
-          .timeout(const Duration(seconds: 5));
+          .timeout(const Duration(seconds: 8));
 
       if (response.statusCode == 200) {
         final body = _tryDecodeJson(response.bodyBytes);
         if (body != null) return AppVersionInfo.fromGithubRelease(body);
+      } else if (throwOnError) {
+        throw ApiException('No se pudo consultar actualizaciones', response.statusCode);
       }
-    } catch (_) {
+    } catch (e) {
+      if (throwOnError) rethrow;
       // Sin red, límite de la API de GitHub o release sin APK: retorno silencioso
     }
     return null;
