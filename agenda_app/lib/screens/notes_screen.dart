@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -5,9 +6,11 @@ import '../models/sticky_note.dart';
 import '../models/user.dart';
 import '../services/api_service.dart';
 import '../services/month_state_service.dart';
+import '../services/offline_sync_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_dialogs.dart';
 import '../widgets/month_selector_bar.dart';
+import '../widgets/sync_status_banner.dart';
 import '../widgets/user_filter_bar.dart';
 
 class NotesScreen extends StatefulWidget {
@@ -20,6 +23,7 @@ class NotesScreen extends StatefulWidget {
 class _NotesScreenState extends State<NotesScreen> {
   List<StickyNote> _notes = [];
   bool _isLoading = true;
+  bool _showingCache = false;
   int? _filterUserId; // Para el Admin: null = todas, o id específico
   List<User> _usersList = [];
 
@@ -28,6 +32,7 @@ class _NotesScreenState extends State<NotesScreen> {
   @override
   void initState() {
     super.initState();
+    OfflineSyncService.instance.syncRevisionNotifier.addListener(_onSyncRevision);
     _loadNotes();
     if (currentUser?.isAdmin == true) {
       _loadUsers();
@@ -36,7 +41,29 @@ class _NotesScreenState extends State<NotesScreen> {
 
   @override
   void dispose() {
+    OfflineSyncService.instance.syncRevisionNotifier.removeListener(_onSyncRevision);
     super.dispose();
+  }
+
+  void _onSyncRevision() {
+    if (mounted) {
+      _reloadFromLocalCache();
+    }
+  }
+
+  Future<void> _reloadFromLocalCache() async {
+    final userId = currentUser?.id;
+    if (userId == null) return;
+    var cached = await OfflineSyncService.instance.loadCachedNotes(userId);
+    if (_filterUserId != null) {
+      cached = cached.where((n) => n.userId == _filterUserId).toList();
+    }
+    if (mounted) {
+      setState(() {
+        _notes = cached;
+        _isLoading = false;
+      });
+    }
   }
 
   Future<void> _loadUsers() async {
@@ -47,15 +74,38 @@ class _NotesScreenState extends State<NotesScreen> {
   }
 
   Future<void> _loadNotes() async {
-    setState(() => _isLoading = true);
-    try {
-      final notes = await ApiService.instance.getNotes(userId: _filterUserId);
+    final userId = currentUser?.id;
+    if (userId == null) return;
+
+    // Mostrar caché local inmediatamente si aún no hay datos en pantalla
+    if (_notes.isEmpty) {
+      var cached = await OfflineSyncService.instance.loadCachedNotes(userId);
+      if (_filterUserId != null) {
+        cached = cached.where((n) => n.userId == _filterUserId).toList();
+      }
       if (mounted) {
         setState(() {
-          _notes = notes;
+          _notes = cached;
+          _isLoading = cached.isEmpty;
+        });
+      }
+    }
+
+    try {
+      final result = await OfflineSyncService.instance.fetchNotes(
+        userId: userId,
+        filterUserId: _filterUserId,
+      );
+      if (mounted) {
+        setState(() {
+          _notes = result.items;
+          _showingCache = result.fromCache;
           _isLoading = false;
         });
       }
+    } on ApiSessionExpiredException {
+      // Ya se redirige al login desde ApiService.onSessionExpired
+      if (mounted) setState(() => _isLoading = false);
     } catch (e) {
       if (mounted) {
         setState(() => _isLoading = false);
@@ -64,11 +114,28 @@ class _NotesScreenState extends State<NotesScreen> {
     }
   }
 
+  Future<void> _syncNow() async {
+    final userId = currentUser?.id;
+    if (userId == null) return;
+    final ok = await OfflineSyncService.instance.flushQueue(userId);
+    await _loadNotes();
+    if (!mounted) return;
+    if (ok) {
+      AppSnackBar.show(context, 'Notas sincronizadas correctamente', isSuccess: true);
+    } else {
+      AppSnackBar.show(
+        context,
+        'Sin conexión todavía. Tus notas siguen seguras en este celular.',
+      );
+    }
+  }
+
   void _openNoteEditor({StickyNote? note}) {
     final textController = TextEditingController(text: note?.content ?? '');
     String selectedColorHex = note?.color ?? '#FFF59D';
     String selectedFontFamily = note?.fontFamily ?? 'handwriting';
     bool isPinned = note?.isPinned ?? false;
+    bool isSaving = false;
 
     const fontOptions = [
       {'id': 'handwriting', 'label': 'Manuscrita'},
@@ -279,7 +346,7 @@ class _NotesScreenState extends State<NotesScreen> {
                   ),
                   const SizedBox(height: 20),
 
-                  // Botón Guardar
+                  // Botón Guardar (persiste en disco primero: cero pérdida de datos)
                   ElevatedButton(
                     style: ElevatedButton.styleFrom(
                       backgroundColor: Colors.black87,
@@ -289,38 +356,63 @@ class _NotesScreenState extends State<NotesScreen> {
                       ),
                       padding: const EdgeInsets.symmetric(vertical: 14),
                     ),
-                    onPressed: () async {
-                      final content = textController.text.trim();
-                      if (content.isEmpty) return;
+                    onPressed: isSaving
+                        ? null
+                        : () async {
+                            final content = textController.text.trim();
+                            final user = currentUser;
+                            if (content.isEmpty || user == null) return;
 
-                      Navigator.pop(modalCtx);
+                            setModalState(() => isSaving = true);
 
-                      try {
-                        if (note == null) {
-                          await ApiService.instance.createNote(
-                            content: content,
-                            color: selectedColorHex,
-                            fontFamily: selectedFontFamily,
-                            isPinned: isPinned,
-                            monthYear: MonthStateService.instance.activeMonthYearString,
-                          );
-                        } else {
-                          await ApiService.instance.updateNote(
-                            note.id,
-                            content: content,
-                            color: selectedColorHex,
-                            fontFamily: selectedFontFamily,
-                            isPinned: isPinned,
-                          );
-                        }
-                        _loadNotes();
-                      } catch (e) {
-                        if (mounted) {
-                          AppSnackBar.show(context, 'Error al guardar: $e', isError: true);
-                        }
-                      }
-                    },
-                    child: const Text('Guardar Nota', style: TextStyle(fontSize: 16)),
+                            try {
+                              if (note == null) {
+                                await OfflineSyncService.instance.saveNewNote(
+                                  userId: user.id,
+                                  username: user.username,
+                                  content: content,
+                                  color: selectedColorHex,
+                                  fontFamily: selectedFontFamily,
+                                  isPinned: isPinned,
+                                  monthYear: MonthStateService.instance.activeMonthYearString,
+                                  awaitSync: false,
+                                );
+                              } else {
+                                await OfflineSyncService.instance.saveUpdatedNote(
+                                  userId: user.id,
+                                  original: note,
+                                  content: content,
+                                  color: selectedColorHex,
+                                  fontFamily: selectedFontFamily,
+                                  isPinned: isPinned,
+                                  awaitSync: false,
+                                );
+                              }
+
+                              if (modalCtx.mounted) {
+                                Navigator.pop(modalCtx);
+                              }
+                              await _reloadFromLocalCache();
+
+                              // Sincronizar en segundo plano sin congelar la UI
+                              unawaited(_syncAfterLocalSave(user.id));
+                            } catch (e) {
+                              if (modalCtx.mounted) {
+                                setModalState(() => isSaving = false);
+                              }
+                              if (mounted) {
+                                AppSnackBar.show(
+                                  context,
+                                  'No se pudo guardar localmente: $e',
+                                  isError: true,
+                                );
+                              }
+                            }
+                          },
+                    child: Text(
+                      isSaving ? 'Guardando...' : 'Guardar Nota',
+                      style: const TextStyle(fontSize: 16),
+                    ),
                   ),
                 ],
               ),
@@ -329,6 +421,20 @@ class _NotesScreenState extends State<NotesScreen> {
         },
       ),
     );
+  }
+
+  Future<void> _syncAfterLocalSave(int userId) async {
+    final synced = await OfflineSyncService.instance.flushQueue(userId);
+    if (!mounted) return;
+    if (synced) {
+      await _reloadFromLocalCache();
+    } else {
+      setState(() => _showingCache = true);
+      AppSnackBar.show(
+        context,
+        'Nota guardada en este celular. Se subirá automáticamente al volver el internet.',
+      );
+    }
   }
 
   Color _hexToColor(String hexCode) {
@@ -342,6 +448,9 @@ class _NotesScreenState extends State<NotesScreen> {
   }
 
   Future<void> _confirmDelete(int noteId) async {
+    final userId = currentUser?.id;
+    if (userId == null) return;
+
     final ok = await AppDialogs.confirmAction(
       context,
       title: 'Eliminar Nota',
@@ -352,25 +461,33 @@ class _NotesScreenState extends State<NotesScreen> {
     );
 
     if (ok) {
-      try {
-        await ApiService.instance.deleteNote(noteId);
-        if (mounted) {
-          AppSnackBar.show(context, 'Nota eliminada correctamente', isSuccess: true);
-        }
-        _loadNotes();
-      } catch (e) {
-        if (mounted) {
-          AppSnackBar.show(context, 'Error al eliminar: $e', isError: true);
-        }
+      await OfflineSyncService.instance.deleteNoteOfflineFirst(
+        userId: userId,
+        noteId: noteId,
+        awaitSync: false,
+      );
+      await _reloadFromLocalCache();
+      if (mounted) {
+        AppSnackBar.show(context, 'Nota eliminada', isSuccess: true);
       }
+      unawaited(OfflineSyncService.instance.flushQueue(userId));
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final parentScaffold = Scaffold.maybeOf(context);
+
     return Scaffold(
       backgroundColor: const Color(0xFFF1F5F9),
       appBar: AppBar(
+        leading: parentScaffold?.hasDrawer == true
+            ? IconButton(
+                icon: const Icon(Icons.menu),
+                tooltip: 'Menú',
+                onPressed: () => parentScaffold?.openDrawer(),
+              )
+            : null,
         title: const Text('Notas Adhesivas'),
         actions: [
           IconButton(
@@ -383,6 +500,10 @@ class _NotesScreenState extends State<NotesScreen> {
       body: Column(
         children: [
           const MonthSelectorBar(),
+          SyncStatusBanner(
+            showingCache: _showingCache,
+            onSyncNow: _syncNow,
+          ),
           if (currentUser?.isAdmin == true)
             UserFilterBar(
               users: _usersList,
@@ -468,7 +589,7 @@ class _NotesScreenState extends State<NotesScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // Barra superior de la tarjeta (pin y autor si aplica)
+              // Barra superior de la tarjeta (autor, estado pendiente y pin)
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
@@ -490,15 +611,34 @@ class _NotesScreenState extends State<NotesScreen> {
                     )
                   else
                     const SizedBox.shrink(),
-                  if (note.isPinned)
-                    Icon(
-                      Icons.push_pin,
-                      size: 16,
-                      color: Colors.red.shade700,
-                    ),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (note.pendingSync)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 4),
+                          child: Tooltip(
+                            message: 'Guardado en el celular (pendiente de subir)',
+                            child: Icon(
+                              Icons.cloud_upload_outlined,
+                              size: 15,
+                              color: Colors.amber.shade900,
+                            ),
+                          ),
+                        ),
+                      if (note.isPinned)
+                        Icon(
+                          Icons.push_pin,
+                          size: 16,
+                          color: Colors.red.shade700,
+                        ),
+                    ],
+                  ),
                 ],
               ),
-              if (currentUser?.isAdmin == true && note.username != null)
+              if ((currentUser?.isAdmin == true && note.username != null) ||
+                  note.pendingSync ||
+                  note.isPinned)
                 const SizedBox(height: 6),
 
               // Contenido Libre respetando la tipografía elegida

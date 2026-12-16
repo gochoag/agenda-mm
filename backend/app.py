@@ -55,8 +55,20 @@ def create_app():
     # Sin CORS: la app móvil no lo necesita y no hay cliente web
     db.init_app(app)
     migrate.init_app(app, db, directory=os.path.join(base_dir, 'migrations'))
-    JWTManager(app)
+    jwt = JWTManager(app)
     limiter.init_app(app)
+
+    @jwt.expired_token_loader
+    def expired_token_callback(_jwt_header, _jwt_payload):
+        return jsonify({'error': 'Tu sesión ha expirado', 'code': 'token_expired'}), 401
+
+    @jwt.invalid_token_loader
+    def invalid_token_callback(_reason):
+        return jsonify({'error': 'Sesión inválida', 'code': 'invalid_token'}), 401
+
+    @jwt.unauthorized_loader
+    def missing_token_callback(_reason):
+        return jsonify({'error': 'Autenticación requerida', 'code': 'missing_token'}), 401
 
     # Registrar blueprints
     app.register_blueprint(auth_bp)
@@ -82,6 +94,11 @@ def create_app():
     @app.errorhandler(429)
     def too_many(_e):
         return jsonify({'error': 'Demasiadas peticiones. Espera un momento e inténtalo de nuevo.'}), 429
+
+    @app.errorhandler(500)
+    def server_error(e):
+        app.logger.exception('Error interno no controlado: %s', e)
+        return jsonify({'error': 'Error interno en el servidor. Inténtalo de nuevo.'}), 500
 
     # Comandos CLI de Flask
     _register_cli_commands(app)

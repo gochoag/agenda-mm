@@ -1,8 +1,16 @@
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity, get_jwt
+from sqlalchemy.exc import IntegrityError
 from backend.models import db, StickyNote, User
 
 notes_bp = Blueprint('notes', __name__, url_prefix='/api/notes')
+
+
+def _normalize_client_id(raw):
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    return cleaned[:64] if cleaned else None
 
 @notes_bp.route('', methods=['GET'])
 @jwt_required()
@@ -62,9 +70,15 @@ def create_note():
     role = claims.get('role', 'coadmin')
     assigned_user_id = user_id
     if role == 'admin' and 'user_id' in data and data['user_id']:
-        target_user = User.query.get(data['user_id'])
+        target_user = db.session.get(User, data['user_id'])
         if target_user:
             assigned_user_id = target_user.id
+
+    client_id = _normalize_client_id(data.get('client_id'))
+    if client_id:
+        existing = StickyNote.query.filter_by(user_id=assigned_user_id, client_id=client_id).first()
+        if existing:
+            return jsonify({'message': 'Nota ya registrada', 'note': existing.to_dict()}), 200
 
     note = StickyNote(
         user_id=assigned_user_id,
@@ -72,10 +86,19 @@ def create_note():
         color=color,
         font_family=font_family,
         is_pinned=is_pinned,
-        month_year=month_year
+        month_year=month_year,
+        client_id=client_id,
     )
     db.session.add(note)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        if client_id:
+            existing = StickyNote.query.filter_by(user_id=assigned_user_id, client_id=client_id).first()
+            if existing:
+                return jsonify({'message': 'Nota ya registrada', 'note': existing.to_dict()}), 200
+        raise
 
     return jsonify({'message': 'Nota creada exitosamente', 'note': note.to_dict()}), 201
 

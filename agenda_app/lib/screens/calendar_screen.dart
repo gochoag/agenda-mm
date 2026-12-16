@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../models/calendar_event.dart';
@@ -5,9 +6,11 @@ import '../models/user.dart';
 import '../services/api_service.dart';
 import '../services/month_state_service.dart';
 import '../services/notification_service.dart';
+import '../services/offline_sync_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_dialogs.dart';
 import '../widgets/month_selector_bar.dart';
+import '../widgets/sync_status_banner.dart';
 import '../widgets/user_filter_bar.dart';
 
 class CalendarScreen extends StatefulWidget {
@@ -20,6 +23,7 @@ class CalendarScreen extends StatefulWidget {
 class _CalendarScreenState extends State<CalendarScreen> {
   List<CalendarEvent> _events = [];
   bool _isLoading = true;
+  bool _showingCache = false;
   int? _filterUserId;
   List<User> _usersList = [];
 
@@ -28,6 +32,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
   @override
   void initState() {
     super.initState();
+    OfflineSyncService.instance.syncRevisionNotifier.addListener(_onSyncRevision);
     _loadEvents();
     if (currentUser?.isAdmin == true) {
       _loadUsers();
@@ -36,7 +41,35 @@ class _CalendarScreenState extends State<CalendarScreen> {
 
   @override
   void dispose() {
+    OfflineSyncService.instance.syncRevisionNotifier.removeListener(_onSyncRevision);
     super.dispose();
+  }
+
+  void _onSyncRevision() {
+    if (mounted) {
+      _reloadFromLocalCache();
+    }
+  }
+
+  Future<void> _reloadFromLocalCache() async {
+    final userId = currentUser?.id;
+    if (userId == null) return;
+    var cached = await OfflineSyncService.instance.loadCachedEvents(userId);
+    if (_filterUserId != null) {
+      cached = cached.where((e) => e.userId == _filterUserId).toList();
+    }
+    if (mounted) {
+      setState(() {
+        _events = cached;
+        _isLoading = false;
+      });
+    }
+    unawaited(
+      NotificationService.instance.syncEventNotifications(
+        cached,
+        currentUserId: userId,
+      ),
+    );
   }
 
   Future<void> _loadUsers() async {
@@ -47,15 +80,43 @@ class _CalendarScreenState extends State<CalendarScreen> {
   }
 
   Future<void> _loadEvents() async {
-    setState(() => _isLoading = true);
-    try {
-      final events = await ApiService.instance.getCalendarEvents(userId: _filterUserId);
+    final userId = currentUser?.id;
+    if (userId == null) return;
+
+    if (_events.isEmpty) {
+      var cached = await OfflineSyncService.instance.loadCachedEvents(userId);
+      if (_filterUserId != null) {
+        cached = cached.where((e) => e.userId == _filterUserId).toList();
+      }
       if (mounted) {
         setState(() {
-          _events = events;
+          _events = cached;
+          _isLoading = cached.isEmpty;
+        });
+      }
+    }
+
+    try {
+      final result = await OfflineSyncService.instance.fetchEvents(
+        userId: userId,
+        filterUserId: _filterUserId,
+      );
+      if (mounted) {
+        setState(() {
+          _events = result.items;
+          _showingCache = result.fromCache;
           _isLoading = false;
         });
       }
+      // Resincronizar todas las alarmas locales de eventos futuros del usuario actual
+      unawaited(
+        NotificationService.instance.syncEventNotifications(
+          result.items,
+          currentUserId: userId,
+        ),
+      );
+    } on ApiSessionExpiredException {
+      if (mounted) setState(() => _isLoading = false);
     } catch (e) {
       if (mounted) {
         setState(() => _isLoading = false);
@@ -64,13 +125,38 @@ class _CalendarScreenState extends State<CalendarScreen> {
     }
   }
 
-  void _openEventEditor({CalendarEvent? event}) {
+  Future<void> _syncNow() async {
+    final userId = currentUser?.id;
+    if (userId == null) return;
+    final ok = await OfflineSyncService.instance.flushQueue(userId);
+    await _loadEvents();
+    if (!mounted) return;
+    if (ok) {
+      AppSnackBar.show(context, 'Eventos sincronizados correctamente', isSuccess: true);
+    } else {
+      AppSnackBar.show(
+        context,
+        'Sin conexión todavía. Tus eventos siguen seguros en este celular.',
+      );
+    }
+  }
+
+  Future<void> _openEventEditor({CalendarEvent? event}) async {
     final detailController = TextEditingController(text: event?.detail ?? '');
     DateTime selectedDate = MonthStateService.instance.isViewingCurrentMonth
         ? DateTime.now()
-        : DateTime(MonthStateService.instance.activeMonth.year, MonthStateService.instance.activeMonth.month, 1, 9, 0);
+        : DateTime(
+            MonthStateService.instance.activeMonth.year,
+            MonthStateService.instance.activeMonth.month,
+            1,
+            9,
+            0,
+          );
     TimeOfDay selectedTime = const TimeOfDay(hour: 9, minute: 0);
-    bool shouldNotify = true;
+    bool shouldNotify = event == null
+        ? true
+        : !(await NotificationService.instance.isEventReminderMuted(event.id));
+    bool isSaving = false;
 
     if (event != null && event.eventDate.isNotEmpty) {
       try {
@@ -78,6 +164,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
         selectedTime = TimeOfDay(hour: selectedDate.hour, minute: selectedDate.minute);
       } catch (_) {}
     }
+
+    if (!mounted) return;
 
     showModalBottomSheet(
       context: context,
@@ -188,11 +276,11 @@ class _CalendarScreenState extends State<CalendarScreen> {
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: const Text(
-                      'Activar recordatorio push',
+                      'Activar recordatorio',
                       style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
                     ),
                     subtitle: const Text(
-                      'Notificará en la fecha y hora seleccionada',
+                      'Avisará puntualmente en la fecha y hora seleccionada',
                       style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
                     ),
                     value: shouldNotify,
@@ -201,72 +289,88 @@ class _CalendarScreenState extends State<CalendarScreen> {
                   const SizedBox(height: 20),
 
                   ElevatedButton(
-                    onPressed: () async {
-                      final detail = detailController.text.trim();
-                      if (detail.isEmpty) return;
+                    onPressed: isSaving
+                        ? null
+                        : () async {
+                            final detail = detailController.text.trim();
+                            final user = currentUser;
+                            if (detail.isEmpty || user == null) return;
 
-                      final finalDateTime = DateTime(
-                        selectedDate.year,
-                        selectedDate.month,
-                        selectedDate.day,
-                        selectedTime.hour,
-                        selectedTime.minute,
-                      );
-
-                      final dateStr = finalDateTime.toIso8601String();
-
-                      Navigator.pop(modalCtx);
-
-                      try {
-                        if (event == null) {
-                          final newEv = await ApiService.instance.createCalendarEvent(
-                            detail: detail,
-                            eventDate: dateStr,
-                          );
-                          if (shouldNotify) {
-                            final ok = await NotificationService.instance.scheduleNotification(                              id: newEv.id,
-                              title: 'Recordatorio de Agenda',
-                              body: detail,
-                              scheduledDate: finalDateTime,
+                            final finalDateTime = DateTime(
+                              selectedDate.year,
+                              selectedDate.month,
+                              selectedDate.day,
+                              selectedTime.hour,
+                              selectedTime.minute,
                             );
-                            if (mounted && ok) {
-                              AppSnackBar.show(
-                                context,
-                                'Recordatorio fijado para ${DateFormat('dd/MM HH:mm').format(finalDateTime)}',
-                                isSuccess: true,
-                              );
+                            final dateStr = finalDateTime.toIso8601String();
+
+                            setModalState(() => isSaving = true);
+
+                            try {
+                              late CalendarEvent savedEv;
+                              if (event == null) {
+                                final res = await OfflineSyncService.instance.saveNewEvent(
+                                  userId: user.id,
+                                  username: user.username,
+                                  detail: detail,
+                                  eventDate: dateStr,
+                                  awaitSync: false,
+                                );
+                                savedEv = res.item;
+                              } else {
+                                final res = await OfflineSyncService.instance.saveUpdatedEvent(
+                                  userId: user.id,
+                                  original: event,
+                                  detail: detail,
+                                  eventDate: dateStr,
+                                  awaitSync: false,
+                                );
+                                savedEv = res.item;
+                              }
+
+                              bool reminderScheduled = false;
+                              if (shouldNotify) {
+                                reminderScheduled = await NotificationService.instance
+                                    .scheduleEventReminder(savedEv);
+                              } else {
+                                await NotificationService.instance.cancelEventReminder(
+                                  savedEv.id,
+                                  markMuted: true,
+                                );
+                              }
+
+                              if (modalCtx.mounted) {
+                                Navigator.pop(modalCtx);
+                              }
+                              await _reloadFromLocalCache();
+
+                              if (mounted && reminderScheduled) {
+                                AppSnackBar.show(
+                                  context,
+                                  'Recordatorio fijado para ${DateFormat('dd/MM HH:mm').format(finalDateTime)}',
+                                  isSuccess: true,
+                                );
+                              }
+
+                              unawaited(_syncAfterLocalSave(user.id));
+                            } catch (e) {
+                              if (modalCtx.mounted) {
+                                setModalState(() => isSaving = false);
+                              }
+                              if (mounted) {
+                                AppSnackBar.show(
+                                  context,
+                                  'No se pudo guardar localmente: $e',
+                                  isError: true,
+                                );
+                              }
                             }
-                          }
-                        } else {
-                          final updatedEv = await ApiService.instance.updateCalendarEvent(
-                            event.id,
-                            detail: detail,
-                            eventDate: dateStr,
-                          );
-                          if (shouldNotify) {
-                            final ok = await NotificationService.instance.scheduleNotification(
-                              id: updatedEv.id,
-                              title: 'Recordatorio de Agenda',
-                              body: detail,
-                              scheduledDate: finalDateTime,
-                            );
-                            if (mounted && ok) {
-                              AppSnackBar.show(
-                                context,
-                                'Recordatorio actualizado para ${DateFormat('dd/MM HH:mm').format(finalDateTime)}',
-                                isSuccess: true,
-                              );
-                            }
-                          }
-                        }
-                        _loadEvents();
-                      } catch (e) {
-                        if (mounted) {
-                          AppSnackBar.show(context, 'Error al guardar: $e', isError: true);
-                        }
-                      }
-                    },
-                    child: const Text('Guardar en Calendario', style: TextStyle(fontSize: 16)),
+                          },
+                    child: Text(
+                      isSaving ? 'Guardando...' : 'Guardar en Calendario',
+                      style: const TextStyle(fontSize: 16),
+                    ),
                   ),
                 ],
               ),
@@ -277,15 +381,42 @@ class _CalendarScreenState extends State<CalendarScreen> {
     );
   }
 
+  Future<void> _syncAfterLocalSave(int userId) async {
+    final synced = await OfflineSyncService.instance.flushQueue(userId);
+    if (!mounted) return;
+    if (synced) {
+      await _reloadFromLocalCache();
+    } else {
+      setState(() => _showingCache = true);
+      AppSnackBar.show(
+        context,
+        'Evento guardado en este celular. Se subirá automáticamente al volver el internet.',
+      );
+    }
+  }
+
   Future<void> _updateEventStatus(CalendarEvent event, String newStatus) async {
-    try {
-      await ApiService.instance.updateCalendarEvent(event.id, status: newStatus);
-      _loadEvents();
-    } catch (e) {
-      if (mounted) {
-        AppSnackBar.show(context, 'Error: $e', isError: true);
+    final userId = currentUser?.id;
+    if (userId == null) return;
+
+    final res = await OfflineSyncService.instance.saveUpdatedEvent(
+      userId: userId,
+      original: event,
+      status: newStatus,
+      awaitSync: false,
+    );
+
+    if (newStatus == 'completado') {
+      await NotificationService.instance.cancelEventReminder(event.id);
+    } else {
+      final muted = await NotificationService.instance.isEventReminderMuted(event.id);
+      if (!muted) {
+        await NotificationService.instance.scheduleEventReminder(res.item);
       }
     }
+
+    await _reloadFromLocalCache();
+    unawaited(OfflineSyncService.instance.flushQueue(userId));
   }
 
   Future<void> _toggleStatus(CalendarEvent event) async {
@@ -294,42 +425,52 @@ class _CalendarScreenState extends State<CalendarScreen> {
   }
 
   Future<bool> _confirmDeleteEvent(int id) async {
+    final userId = currentUser?.id;
+    if (userId == null) return false;
+
     final ok = await AppDialogs.confirmAction(
       context,
       title: 'Eliminar Evento',
-      message: '¿Estás seguro de que deseas eliminar este evento del calendario? Esta acción no se puede deshacer.',
+      message:
+          '¿Estás seguro de que deseas eliminar este evento del calendario? Esta acción no se puede deshacer.',
       confirmText: 'Eliminar',
       isDestructive: true,
       icon: Icons.delete_outline,
     );
 
     if (ok) {
-      try {
-        await ApiService.instance.deleteCalendarEvent(id);
-        await NotificationService.instance.cancelNotification(id);
-        if (mounted) {
-          AppSnackBar.show(context, 'Evento eliminado correctamente', isSuccess: true);
-        }
-        _loadEvents();
-        return true;
-      } catch (e) {
-        if (mounted) {
-          AppSnackBar.show(context, 'Error al eliminar: $e', isError: true);
-        }
-        return false;
+      await OfflineSyncService.instance.deleteEventOfflineFirst(
+        userId: userId,
+        eventId: id,
+        awaitSync: false,
+      );
+      await NotificationService.instance.cancelEventReminder(id);
+      await _reloadFromLocalCache();
+      if (mounted) {
+        AppSnackBar.show(context, 'Evento eliminado', isSuccess: true);
       }
+      unawaited(OfflineSyncService.instance.flushQueue(userId));
+      return true;
     }
     return false;
   }
 
   @override
   Widget build(BuildContext context) {
+    final parentScaffold = Scaffold.maybeOf(context);
     final pendingEvents = _events.where((e) => !e.isCompleted).toList();
     final completedEvents = _events.where((e) => e.isCompleted).toList();
 
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
       appBar: AppBar(
+        leading: parentScaffold?.hasDrawer == true
+            ? IconButton(
+                icon: const Icon(Icons.menu),
+                tooltip: 'Menú',
+                onPressed: () => parentScaffold?.openDrawer(),
+              )
+            : null,
         title: const Text('Calendario'),
         actions: [
           IconButton(
@@ -342,6 +483,10 @@ class _CalendarScreenState extends State<CalendarScreen> {
       body: Column(
         children: [
           const MonthSelectorBar(),
+          SyncStatusBanner(
+            showingCache: _showingCache,
+            onSyncNow: _syncNow,
+          ),
           if (currentUser?.isAdmin == true)
             UserFilterBar(
               users: _usersList,
@@ -386,12 +531,18 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           padding: const EdgeInsets.all(16),
                           children: [
                             if (pendingEvents.isNotEmpty) ...[
-                              _buildSectionHeader('Pendientes (${pendingEvents.length})', Icons.schedule),
+                              _buildSectionHeader(
+                                'Pendientes (${pendingEvents.length})',
+                                Icons.schedule,
+                              ),
                               ...pendingEvents.map((e) => _buildEventCard(e)),
                               const SizedBox(height: 16),
                             ],
                             if (completedEvents.isNotEmpty) ...[
-                              _buildSectionHeader('Completados (${completedEvents.length})', Icons.check_circle_outline),
+                              _buildSectionHeader(
+                                'Completados (${completedEvents.length})',
+                                Icons.check_circle_outline,
+                              ),
                               ...completedEvents.map((e) => _buildEventCard(e)),
                             ],
                           ],
@@ -496,21 +647,46 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           style: TextStyle(
                             fontSize: 15,
                             fontWeight: FontWeight.w600,
-                            color: event.isCompleted ? AppColors.textSecondary : AppColors.textPrimary,
+                            color: event.isCompleted
+                                ? AppColors.textSecondary
+                                : AppColors.textPrimary,
                             decoration: event.isCompleted ? TextDecoration.lineThrough : null,
                           ),
                         ),
                         const SizedBox(height: 6),
-                        Row(
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
-                            const Icon(Icons.access_time, size: 13, color: AppColors.textSecondary),
-                            const SizedBox(width: 4),
-                            Text(
-                              formattedDateStr,
-                              style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(
+                                  Icons.access_time,
+                                  size: 13,
+                                  color: AppColors.textSecondary,
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  formattedDateStr,
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    color: AppColors.textSecondary,
+                                  ),
+                                ),
+                              ],
                             ),
-                            if (currentUser?.isAdmin == true && event.username != null) ...[
-                              const SizedBox(width: 10),
+                            if (event.pendingSync)
+                              Tooltip(
+                                message: 'Guardado en el celular (pendiente de subir)',
+                                child: Icon(
+                                  Icons.cloud_upload_outlined,
+                                  size: 15,
+                                  color: Colors.amber.shade800,
+                                ),
+                              ),
+                            if (currentUser?.isAdmin == true && event.username != null)
                               Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                                 decoration: BoxDecoration(
@@ -526,7 +702,6 @@ class _CalendarScreenState extends State<CalendarScreen> {
                                   ),
                                 ),
                               ),
-                            ],
                           ],
                         ),
                       ],
