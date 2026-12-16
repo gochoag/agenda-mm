@@ -275,6 +275,90 @@ class AgendaApiTestCase(unittest.TestCase):
 
         print("--- Todas las pruebas del Backend finalizaron con ÉXITO ---\n")
 
+    def test_refresh_token_and_revocation(self):
+        # Login devuelve access token y refresh_token
+        res = self.client.post('/api/auth/login', json={'username': 'admin', 'password': 'admin123'})
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertTrue(data.get('token'))
+        self.assertTrue(data.get('refresh_token'))
+
+        admin_headers = {'Authorization': f"Bearer {data['token']}"}
+        res_create = self.client.post('/api/admin/users', headers=admin_headers, json={
+            'username': 'renovado',
+            'password': 'password123',
+            'role': 'coadmin'
+        })
+        self.assertEqual(res_create.status_code, 201)
+        user_id = res_create.get_json()['user']['id']
+
+        login_u = self.client.post('/api/auth/login', json={'username': 'renovado', 'password': 'password123'}).get_json()
+        refresh_tok = login_u['refresh_token']
+
+        # Renovar sesión con refresh_token funciona
+        res_ref = self.client.post('/api/auth/refresh', headers={'Authorization': f'Bearer {refresh_tok}'})
+        self.assertEqual(res_ref.status_code, 200)
+        ref_data = res_ref.get_json()
+        self.assertTrue(ref_data.get('token'))
+        self.assertTrue(ref_data.get('refresh_token'))
+
+        # Usar el nuevo access token funciona en rutas protegidas
+        res_notes = self.client.get('/api/notes', headers={'Authorization': f"Bearer {ref_data['token']}"})
+        self.assertEqual(res_notes.status_code, 200)
+
+        # Un access token normal NO puede usarse como refresh token
+        res_bad = self.client.post('/api/auth/refresh', headers={'Authorization': f"Bearer {ref_data['token']}"})
+        self.assertIn(res_bad.status_code, (401, 422))
+
+        # Cambiar la contraseña revoca el refresh_token anterior
+        res_pw = self.client.put(f'/api/admin/users/{user_id}/password', headers=admin_headers, json={
+            'new_password': 'nueva_password_999'
+        })
+        self.assertEqual(res_pw.status_code, 200)
+
+        res_revoked = self.client.post('/api/auth/refresh', headers={'Authorization': f"Bearer {ref_data['refresh_token']}"})
+        self.assertEqual(res_revoked.status_code, 401)
+        self.assertEqual(res_revoked.get_json().get('code'), 'password_changed')
+
+    def test_idempotent_creation_with_client_id(self):
+        token, _ = self._login('admin', 'admin123')
+        headers = {'Authorization': f'Bearer {token}'}
+
+        # 1. Nota idempotente (simula reintento tras corte de internet al responder)
+        payload_note = {
+            'content': 'Nota sin duplicar',
+            'color': '#FFF59D',
+            'font_family': 'clean',
+            'client_id': 'note_test_abc123'
+        }
+        r1 = self.client.post('/api/notes', headers=headers, json=payload_note)
+        self.assertEqual(r1.status_code, 201)
+        note_id = r1.get_json()['note']['id']
+
+        r2 = self.client.post('/api/notes', headers=headers, json=payload_note)
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.get_json()['note']['id'], note_id)
+
+        notes = self.client.get('/api/notes', headers=headers).get_json()['notes']
+        self.assertEqual(len(notes), 1)
+
+        # 2. Evento idempotente
+        payload_event = {
+            'detail': 'Cita sin duplicar',
+            'event_date': '2026-12-20T14:30:00',
+            'client_id': 'evt_test_xyz789'
+        }
+        e1 = self.client.post('/api/calendar', headers=headers, json=payload_event)
+        self.assertEqual(e1.status_code, 201)
+        event_id = e1.get_json()['event']['id']
+
+        e2 = self.client.post('/api/calendar', headers=headers, json=payload_event)
+        self.assertEqual(e2.status_code, 200)
+        self.assertEqual(e2.get_json()['event']['id'], event_id)
+
+        events = self.client.get('/api/calendar', headers=headers).get_json()['events']
+        self.assertEqual(len(events), 1)
+
 
 class SecurityTestCase(unittest.TestCase):
     def test_login_rate_limit_and_body_size(self):

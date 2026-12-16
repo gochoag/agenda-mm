@@ -44,7 +44,12 @@ class CalendarEvent(db.Model):
     detail = db.Column(db.Text, nullable=False)
     event_date = db.Column(db.String(30), nullable=False)  # ISO string o YYYY-MM-DD HH:MM
     status = db.Column(db.String(20), nullable=False, default='pendiente')  # 'pendiente', 'completado'
+    client_id = db.Column(db.String(64), nullable=True)
     created_at = db.Column(db.DateTime, default=utc_now)
+
+    __table_args__ = (
+        db.UniqueConstraint('user_id', 'client_id', name='uq_calendar_event_user_client_id'),
+    )
 
     def to_dict(self):
         return {
@@ -54,6 +59,7 @@ class CalendarEvent(db.Model):
             'detail': self.detail,
             'event_date': self.event_date,
             'status': self.status,
+            'client_id': self.client_id,
             'created_at': self.created_at.isoformat() if self.created_at else None
         }
 
@@ -68,8 +74,13 @@ class StickyNote(db.Model):
     font_family = db.Column(db.String(30), nullable=False, server_default='handwriting', default='handwriting')  # handwriting, casual, clean, mono
     is_pinned = db.Column(db.Boolean, default=False)
     month_year = db.Column(db.String(7), nullable=True, index=True)  # YYYY-MM para seccionar por mes
+    client_id = db.Column(db.String(64), nullable=True)
     created_at = db.Column(db.DateTime, default=utc_now)
     updated_at = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        db.UniqueConstraint('user_id', 'client_id', name='uq_sticky_note_user_client_id'),
+    )
 
     def to_dict(self):
         computed_month = self.month_year or (self.created_at.strftime('%Y-%m') if self.created_at else None)
@@ -82,6 +93,7 @@ class StickyNote(db.Model):
             'font_family': self.font_family or 'handwriting',
             'is_pinned': self.is_pinned,
             'month_year': computed_month,
+            'client_id': self.client_id,
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'updated_at': self.updated_at.isoformat() if self.updated_at else None
         }

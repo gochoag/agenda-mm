@@ -1,8 +1,16 @@
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity, get_jwt
+from sqlalchemy.exc import IntegrityError
 from backend.models import db, CalendarEvent, User
 
 calendar_bp = Blueprint('calendar', __name__, url_prefix='/api/calendar')
+
+
+def _normalize_client_id(raw):
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    return cleaned[:64] if cleaned else None
 
 @calendar_bp.route('', methods=['GET'])
 @jwt_required()
@@ -52,18 +60,33 @@ def create_event():
     role = claims.get('role', 'coadmin')
     assigned_user_id = user_id
     if role == 'admin' and 'user_id' in data and data['user_id']:
-        target_user = User.query.get(data['user_id'])
+        target_user = db.session.get(User, data['user_id'])
         if target_user:
             assigned_user_id = target_user.id
+
+    client_id = _normalize_client_id(data.get('client_id'))
+    if client_id:
+        existing = CalendarEvent.query.filter_by(user_id=assigned_user_id, client_id=client_id).first()
+        if existing:
+            return jsonify({'message': 'Evento ya registrado', 'event': existing.to_dict()}), 200
 
     event = CalendarEvent(
         user_id=assigned_user_id,
         detail=detail,
         event_date=event_date,
-        status=status
+        status=status,
+        client_id=client_id,
     )
     db.session.add(event)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        if client_id:
+            existing = CalendarEvent.query.filter_by(user_id=assigned_user_id, client_id=client_id).first()
+            if existing:
+                return jsonify({'message': 'Evento ya registrado', 'event': existing.to_dict()}), 200
+        raise
 
     return jsonify({'message': 'Evento creado exitosamente', 'event': event.to_dict()}), 201
 

@@ -39,6 +39,8 @@ class _AdminScreenState extends State<AdminScreen> {
           _isLoadingUsers = false;
         });
       }
+    } on ApiSessionExpiredException {
+      if (mounted) setState(() => _isLoadingUsers = false);
     } catch (e) {
       if (mounted) {
         setState(() => _isLoadingUsers = false);
@@ -364,9 +366,17 @@ class _AdminScreenState extends State<AdminScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final parentScaffold = Scaffold.maybeOf(context);
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
       appBar: AppBar(
+        leading: parentScaffold?.hasDrawer == true
+            ? IconButton(
+                icon: const Icon(Icons.menu),
+                tooltip: 'Menú',
+                onPressed: () => parentScaffold?.openDrawer(),
+              )
+            : null,
         title: const Text('Panel de Administración'),
       ),
       body: ListView(

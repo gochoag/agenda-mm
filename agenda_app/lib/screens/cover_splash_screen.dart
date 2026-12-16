@@ -2,10 +2,9 @@ import 'package:flutter/material.dart';
 import '../models/monthly_cover.dart';
 import '../services/api_service.dart';
 import '../services/month_state_service.dart';
-import '../services/update_service.dart';
+import '../services/offline_sync_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/cover_card_view.dart';
-import '../widgets/update_dialog.dart';
 import 'cover_editor_screen.dart';
 import 'main_shell.dart';
 
@@ -50,29 +49,19 @@ class _CoverSplashScreenState extends State<CoverSplashScreen> with SingleTicker
   }
 
   Future<void> _initFlow() async {
-    // 1. Verificar si hay actualización pendiente antes de proceder
-    try {
-      final updateInfo = await UpdateService.instance.checkForUpdate();
-      if (updateInfo != null && mounted) {
-        final pkg = await UpdateService.instance.getPackageInfo();
-        if (mounted) {
-          await showDialog(
-            context: context,
-            barrierDismissible: !updateInfo.forceUpdate,
-            builder: (dialogCtx) => UpdateDialog(
-              versionInfo: updateInfo,
-              currentVersion: pkg.version,
-            ),
-          );
-        }
-      }
-    } catch (_) {}
-
     await MonthStateService.instance.init();
     final currentReal = MonthStateService.instance.currentRealMonthYearString;
+    final userId = ApiService.instance.currentUser?.id;
 
     try {
-      final cover = await ApiService.instance.getMonthlyCover(currentReal);
+      final cover = await ApiService.instance.getMonthlyCover(
+        currentReal,
+        timeout: ApiService.quickTimeout,
+      );
+
+      if (userId != null && cover.exists) {
+        await OfflineSyncService.instance.saveCachedCover(userId, cover);
+      }
 
       // Si el usuario aún no tiene carátula (ni diseñada ni omitida):
       if (!cover.exists) {
@@ -96,17 +85,35 @@ class _CoverSplashScreenState extends State<CoverSplashScreen> with SingleTicker
         });
         _animController.forward();
       }
+    } on ApiSessionExpiredException {
+      // ApiService.onSessionExpired ya redirige limpiamente al LoginScreen: no entrar a MainShell
+      return;
     } catch (_) {
-      // Fallback si no hay conexión
-      if (mounted) {
-        _enterMainApp();
-        return;
+      // Sin conexión o servidor lento: usar carátula en caché si existe, o entrar directo sin bloquear
+      if (userId != null) {
+        final cached = await OfflineSyncService.instance.loadCachedCover(userId, currentReal);
+        if (cached != null && cached.exists && mounted) {
+          setState(() {
+            _currentCover = cached;
+            _isLoading = false;
+          });
+          _animController.forward();
+          await Future.delayed(const Duration(milliseconds: 1400));
+          if (mounted && ApiService.instance.isAuthenticated) {
+            _enterMainApp();
+          }
+          return;
+        }
       }
+      if (mounted && ApiService.instance.isAuthenticated) {
+        _enterMainApp();
+      }
+      return;
     }
 
     // Esperar a que se aprecie la carátula de inicio
-    await Future.delayed(const Duration(milliseconds: 2000));
-    if (mounted) {
+    await Future.delayed(const Duration(milliseconds: 1800));
+    if (mounted && ApiService.instance.isAuthenticated) {
       _enterMainApp();
     }
   }

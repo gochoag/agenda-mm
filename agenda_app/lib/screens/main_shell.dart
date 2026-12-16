@@ -1,11 +1,15 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/user.dart';
 import '../services/api_service.dart';
 import '../services/notification_service.dart';
+import '../services/offline_sync_service.dart';
 import '../services/update_service.dart';
 import '../services/month_state_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_dialogs.dart';
+import '../widgets/reminder_permissions_dialog.dart';
 import 'notes_screen.dart';
 import 'calendar_screen.dart';
 import 'admin_screen.dart';
@@ -20,17 +24,76 @@ class MainShell extends StatefulWidget {
 }
 
 class _MainShellState extends State<MainShell> {
+  static const String _keyLastPermPromptDay = 'last_reminder_perm_prompt_day_v1';
+
   int _currentIndex = 0;
   String _appVersion = '';
+  NotificationPermissionStatus? _permStatus;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      NotificationService.instance.requestPermissions();
-      UpdateService.instance.checkAndPromptUpdate(context);
-      _loadVersion();
+      _bootstrapSession();
     });
+  }
+
+  Future<void> _bootstrapSession() async {
+    final currentUser = user;
+    if (currentUser != null) {
+      await OfflineSyncService.instance.startMonitoring(currentUser.id);
+      unawaited(OfflineSyncService.instance.flushQueue(currentUser.id));
+      // Reprogramar recordatorios en caché de inmediato (cubre reinicios sin internet)
+      unawaited(_resyncCachedEvents(currentUser.id));
+    }
+
+    _loadVersion();
+    if (mounted) {
+      UpdateService.instance.checkAndPromptUpdate(context);
+    }
+    await _checkNotificationPermissions();
+  }
+
+  Future<void> _resyncCachedEvents(int userId) async {
+    try {
+      final cached = await OfflineSyncService.instance.loadCachedEvents(userId);
+      if (cached.isNotEmpty) {
+        await NotificationService.instance.syncEventNotifications(
+          cached,
+          currentUserId: userId,
+        );
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _checkNotificationPermissions() async {
+    await NotificationService.instance.requestNotificationPermission();
+    final status = await NotificationService.instance.checkPermissionStatus();
+    if (!mounted) return;
+    setState(() => _permStatus = status);
+
+    if (!status.allGranted) {
+      final prefs = await SharedPreferences.getInstance();
+      final today = DateTime.now().toIso8601String().substring(0, 10);
+      final lastShown = prefs.getString(_keyLastPermPromptDay);
+      if (lastShown != today && mounted) {
+        await prefs.setString(_keyLastPermPromptDay, today);
+        if (!mounted) return;
+        await ReminderPermissionsDialog.show(context);
+        final updated = await NotificationService.instance.checkPermissionStatus();
+        if (mounted) {
+          setState(() => _permStatus = updated);
+        }
+      }
+    }
+  }
+
+  Future<void> _openReminderPermissions() async {
+    await ReminderPermissionsDialog.show(context);
+    final updated = await NotificationService.instance.checkPermissionStatus();
+    if (mounted) {
+      setState(() => _permStatus = updated);
+    }
   }
 
   Future<void> _loadVersion() async {
@@ -56,16 +119,32 @@ class _MainShellState extends State<MainShell> {
   }
 
   Future<void> _logout() async {
+    final uid = user?.id;
+    int pending = 0;
+    if (uid != null) {
+      pending = await OfflineSyncService.instance.refreshPendingCount(uid);
+      if (pending > 0) {
+        await OfflineSyncService.instance.flushQueue(uid);
+        pending = await OfflineSyncService.instance.refreshPendingCount(uid);
+      }
+    }
+
+    if (!mounted) return;
+    final message = pending > 0
+        ? 'Tienes $pending cambio(s) guardado(s) en este celular pendientes de subir al servidor. Se conservarán y se subirán cuando vuelvas a iniciar sesión.\n\n¿Deseas cerrar sesión de todos modos?'
+        : '¿Estás seguro de que deseas salir de tu cuenta?';
+
     final confirm = await AppDialogs.confirmAction(
       context,
       title: 'Cerrar Sesión',
-      message: '¿Estás seguro de que deseas salir de tu cuenta?',
+      message: message,
       confirmText: 'Cerrar Sesión',
       isDestructive: true,
       icon: Icons.logout,
     );
 
     if (confirm) {
+      await OfflineSyncService.instance.stopMonitoring();
       await ApiService.instance.logout();
       if (mounted) {
         Navigator.of(context).pushReplacement(
@@ -78,6 +157,7 @@ class _MainShellState extends State<MainShell> {
   @override
   Widget build(BuildContext context) {
     final isAdmin = user?.isAdmin == true;
+    final permMissing = _permStatus != null && !_permStatus!.allGranted;
 
     return Scaffold(
       body: IndexedStack(
@@ -168,6 +248,31 @@ class _MainShellState extends State<MainShell> {
                 },
               ),
             const Divider(),
+            ListTile(
+              leading: Icon(
+                permMissing
+                    ? Icons.notifications_paused_rounded
+                    : Icons.notifications_active_outlined,
+                color: permMissing ? Colors.amber.shade800 : Colors.green.shade700,
+              ),
+              title: const Text('Estado de Recordatorios'),
+              subtitle: Text(
+                permMissing
+                    ? 'Faltan ${_permStatus!.missingCount} permiso(s) para avisar a tiempo'
+                    : 'Permisos y alertas activos',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: permMissing ? Colors.amber.shade900 : AppColors.textSecondary,
+                ),
+              ),
+              trailing: permMissing
+                  ? Icon(Icons.warning_amber_rounded, color: Colors.amber.shade800, size: 20)
+                  : null,
+              onTap: () {
+                Navigator.pop(context);
+                _openReminderPermissions();
+              },
+            ),
             ListTile(
               leading: const Icon(Icons.brush_rounded, color: Color(0xFFD97706)),
               title: const Text('Carátula del Mes (Canva)'),
