@@ -23,7 +23,7 @@ class MainShell extends StatefulWidget {
   State<MainShell> createState() => _MainShellState();
 }
 
-class _MainShellState extends State<MainShell> {
+class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   static const String _keyLastPermPromptDay = 'last_reminder_perm_prompt_day_v1';
 
   int _currentIndex = 0;
@@ -33,9 +33,31 @@ class _MainShellState extends State<MainShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _bootstrapSession();
     });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      unawaited(UpdateService.instance.checkAndPromptUpdate(context));
+      unawaited(_refreshPermissionBadge());
+    }
+  }
+
+  Future<void> _refreshPermissionBadge() async {
+    final updated = await NotificationService.instance.checkPermissionStatus();
+    if (mounted) {
+      setState(() => _permStatus = updated);
+    }
   }
 
   Future<void> _bootstrapSession() async {
@@ -168,6 +190,7 @@ class _MainShellState extends State<MainShell> {
         selectedIndex: _currentIndex,
         onDestinationSelected: (idx) {
           setState(() => _currentIndex = idx);
+          unawaited(UpdateService.instance.checkAndPromptUpdate(context));
         },
         backgroundColor: Colors.white,
         elevation: 3,
